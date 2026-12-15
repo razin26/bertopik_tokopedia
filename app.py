@@ -1,5 +1,6 @@
 import os
 import re
+import shutil
 import zipfile
 
 import pandas as pd
@@ -7,6 +8,7 @@ import plotly.express as px
 import streamlit as st
 from bertopic import BERTopic
 
+import batch_utils as bu
 import ui_components as ui
 
 # 1. Konfigurasi Halaman & Tema Desain
@@ -49,12 +51,16 @@ def normalize_text(s: str) -> str:
 # 3. Load Model & CSV dengan Cache
 @st.cache_resource
 def load_bertopic_model(zip_path: str = "bertopic_model.zip", extract_dir: str = "bertopic_model"):
+    # Ekstrak ke folder sementara lalu rename, supaya ekstraksi yang terputus
+    # tidak meninggalkan folder setengah jadi yang dianggap valid.
     if not os.path.exists(extract_dir):
-        if os.path.exists(zip_path):
-            with zipfile.ZipFile(zip_path, "r") as zip_ref:
-                zip_ref.extractall(extract_dir)
-        else:
+        if not os.path.exists(zip_path):
             return None
+        tmp_dir = extract_dir + "_tmp"
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        with zipfile.ZipFile(zip_path, "r") as zip_ref:
+            zip_ref.extractall(tmp_dir)
+        os.replace(tmp_dir, extract_dir)
     subfolders = [f.path for f in os.scandir(extract_dir) if f.is_dir()]
     model_path = (
         subfolders[0]
@@ -79,6 +85,20 @@ def load_csv_data() -> dict:
     return data
 
 
+MAX_OUTLIER = 0.50  # aturan pemilihan model terbaik di notebook (bagian 4.4)
+MIN_TOPICS = 5
+MIN_WORDS = 4       # sama dengan MIN_WORDS di notebook
+
+
+def pick_best_tuning(df: pd.DataFrame) -> pd.Series:
+    """Pilih kombinasi terbaik dengan aturan yang sama seperti notebook:
+    outlier <= 50% dan topik >= 5, lalu c_v tertinggi."""
+    cand = df[(df["outlier_ratio"] <= MAX_OUTLIER) & (df["n_topics"] >= MIN_TOPICS)]
+    if cand.empty:
+        cand = df
+    return cand.sort_values("c_v", ascending=False).iloc[0]
+
+
 model = load_bertopic_model()
 datasets = load_csv_data()
 df_ringkasan = datasets["ringkasan"]
@@ -99,6 +119,7 @@ with st.sidebar:
             "Ringkasan & Peta Emosi",
             "Eksplorasi Ulasan",
             "Simulasi Prediksi Topik",
+            "Prediksi Batch (Upload CSV)",
             "Evaluasi Tuning Model",
         ],
     )
@@ -121,7 +142,13 @@ if menu == "Ringkasan & Peta Emosi":
         outlier_cnt = int(df_ringkasan.loc[df_ringkasan["Topic"] == -1, "Count"].sum())
         clustered_pct = ((total_docs - outlier_cnt) / total_docs * 100) if total_docs else 0.0
         top_main = valid_topics.iloc[0] if not valid_topics.empty else None
-        best_cv = df_tuning["c_v"].max() if df_tuning is not None and "c_v" in df_tuning.columns else None
+        has_tuning = df_tuning is not None and not df_tuning.empty and "c_v" in df_tuning.columns
+        best_tune = pick_best_tuning(df_tuning) if has_tuning else None
+        best_cv = float(best_tune["c_v"]) if best_tune is not None else None
+        best_params = (
+            f"Grid search · n_neighbors={int(best_tune['n_neighbors'])} · min_cluster={int(best_tune['min_cluster_size'])}"
+            if best_tune is not None else "Data tuning tidak tersedia"
+        )
 
         k1, k2, k3, k4 = st.columns(4)
         with k1:
@@ -132,7 +159,7 @@ if menu == "Ringkasan & Peta Emosi":
             if top_main is not None:
                 ui.render_kpi("Klaster Terbesar", f"Topik {int(top_main['Topic'])} ({int(top_main['Count']):,})", f"{top_main['Proporsi (%)']:.1f}% · {top_main['Tema']}")
         with k4:
-            ui.render_kpi("Coherence Terbaik (c_v)", f"{best_cv:.3f}" if best_cv is not None else "N/A", "n_neighbors=30 · min_cluster=30", muted=True)
+            ui.render_kpi("c_v Terbaik (Grid Search)", f"{best_cv:.3f}" if best_cv is not None else "N/A", best_params, muted=True)
 
         st.write("")
         tab_dist, tab_emo, tab_detail = st.tabs(
@@ -291,7 +318,7 @@ elif menu == "Eksplorasi Ulasan":
             with c_view:
                 mode_tampil = st.radio("Mode Tampilan", ["Kartu", "Tabel"], horizontal=True)
             with c_limit:
-                batas_tampil = st.selectbox("Tampilkan", [12, 24, 48, 100], index=0)
+                batas_tampil = st.selectbox("Tampilkan", [12, 24, 48, 100, 250], index=0)
 
         hasil = df_ulasan.copy()
         if pilih_topik != "Semua":
@@ -302,8 +329,8 @@ elif menu == "Eksplorasi Ulasan":
             hasil = hasil[hasil["Category"] == pilih_kat]
         if kata_cari.strip():
             q = kata_cari.strip()
-            mask_r = hasil["Customer Review"].astype(str).str.contains(q, case=False, na=False)
-            mask_p = hasil["Product Name"].astype(str).str.contains(q, case=False, na=False) if "Product Name" in hasil.columns else False
+            mask_r = hasil["Customer Review"].astype(str).str.contains(q, case=False, na=False, regex=False)
+            mask_p = hasil["Product Name"].astype(str).str.contains(q, case=False, na=False, regex=False) if "Product Name" in hasil.columns else False
             hasil = hasil[mask_r | mask_p]
 
         m1, m2, m3 = st.columns(3)
@@ -330,7 +357,7 @@ elif menu == "Eksplorasi Ulasan":
         else:
             with st.container(border=True):
                 cols_show = [c for c in ["topic", "Emotion", "Category", "Product Name", "Customer Review"] if c in hasil.columns]
-                st.dataframe(hasil[cols_show].head(max(batas_tampil, 150)), width="stretch", hide_index=True)
+                st.dataframe(hasil[cols_show].head(batas_tampil), width="stretch", hide_index=True)
 
 # ==========================================
 # HALAMAN 3: SIMULASI PREDIKSI ULASAN BARU
@@ -370,6 +397,11 @@ elif menu == "Simulasi Prediksi Topik":
                 st.warning("Teks ulasan tidak boleh kosong.")
             else:
                 teks_bersih = normalize_text(ulasan_baru)
+                if len(teks_bersih.split()) < MIN_WORDS:
+                    st.warning(
+                        f"Ulasan hanya {len(teks_bersih.split())} kata. Saat training, ulasan di bawah "
+                        f"{MIN_WORDS} kata dibuang, jadi hasil prediksi untuk teks sependek ini kurang andal."
+                    )
                 with st.spinner("Memprediksi topik..."):
                     topics, _ = model.transform([teks_bersih])
                     pred_tid = int(topics[0])
@@ -378,6 +410,10 @@ elif menu == "Simulasi Prediksi Topik":
                 with res_l:
                     with st.container(border=True):
                         ui.render_section_header("Hasil Klasifikasi Topik")
+                        st.caption(
+                            "Catatan: prediksi memakai kemiripan cosine ke topik terdekat, sehingga hasilnya "
+                            "bisa sedikit berbeda dari penetapan topik di notebook (yang memakai HDBSCAN)."
+                        )
                         if pred_tid == -1:
                             st.info("**Outlier (Topik -1)** — Ulasan tidak masuk ke klaster topik spesifik mana pun.")
                         else:
@@ -405,7 +441,114 @@ elif menu == "Simulasi Prediksi Topik":
                             st.caption("Profil emosi historis hanya tersedia untuk klaster topik valid (T0–T13).")
 
 # ==========================================
-# HALAMAN 4: EVALUASI HYPERPARAMETER TUNING
+# HALAMAN 4: PREDIKSI BATCH (UPLOAD CSV BARU)
+# ==========================================
+elif menu == "Prediksi Batch (Upload CSV)":
+    MAX_ROWS = 1000
+    if model is None:
+        st.error("File `bertopic_model.zip` tidak ditemukan di direktori aplikasi.")
+    else:
+        df_up, col, run_batch, sig = None, None, False, None
+
+        with st.container(border=True):
+            ui.render_section_header(
+                "Prediksi Topik untuk Dataset Ulasan Baru",
+                f"Unggah file CSV berisi ulasan (maksimal {MAX_ROWS:,} baris diproses). "
+                "Data hanya diproses di memori dan tidak disimpan.",
+            )
+            up = st.file_uploader("Unggah file CSV", type=["csv"])
+            if up is not None:
+                try:
+                    df_up = bu.read_csv_flexible(up)
+                except Exception as e:
+                    st.error(f"File tidak bisa dibaca sebagai CSV: {e}")
+
+            if df_up is not None:
+                text_cols, default_idx = bu.guess_text_column(df_up)
+                if df_up.empty or not text_cols:
+                    st.warning("File kosong atau tidak memiliki kolom teks.")
+                    df_up = None
+                else:
+                    col = st.selectbox("Kolom yang berisi teks ulasan", text_cols, index=default_idx)
+                    st.caption(f"{len(df_up):,} baris terbaca. Pratinjau 5 baris pertama:")
+                    st.dataframe(df_up[[col]].head(5), hide_index=True, width="stretch")
+                    run_batch = st.button("Jalankan Prediksi", type="primary")
+                    sig = (up.name, up.size, col)
+
+        if run_batch:
+            prepared, log = bu.prepare_batch(df_up, col, normalize_text, min_words=MIN_WORDS, max_rows=MAX_ROWS)
+            if prepared.empty:
+                st.warning("Tidak ada ulasan yang tersisa setelah pembersihan (kosong, terlalu pendek, atau duplikat).")
+            else:
+                prog = st.progress(0.0, text="Memulai prediksi...")
+                topics_pred = bu.predict_in_batches(
+                    model,
+                    prepared["teks_bersih"].tolist(),
+                    on_progress=lambda done, total: prog.progress(done / total, text=f"Memprediksi {done:,} dari {total:,} ulasan"),
+                )
+                prog.empty()
+                res = prepared.copy()
+                res["prediksi_topik"] = topics_pred
+                res["prediksi_label_topik"] = res["prediksi_topik"].map(lambda t: TOPIC_LABELS.get(int(t), f"Topik {t}"))
+                if df_emosi is not None and "topic" in df_emosi.columns:
+                    emo_map = df_emosi.set_index("topic")["Emosi dominan"]
+                    res["emosi_dominan_klaster"] = res["prediksi_topik"].map(emo_map)
+                st.session_state["batch_result"] = {"sig": sig, "res": res, "log": log, "col": col}
+
+        stored = st.session_state.get("batch_result")
+        if stored is not None and sig is not None and stored["sig"] == sig:
+            res, log, col_txt = stored["res"], stored["log"], stored["col"]
+            n_topik = int((res["prediksi_topik"].drop_duplicates() != -1).sum())
+            top_row = res[res["prediksi_topik"] != -1]["prediksi_label_topik"].value_counts()
+            dibuang = log["kosong"] + log["pendek"] + log["duplikat"]
+
+            st.write("")
+            k1, k2, k3, k4 = st.columns(4)
+            with k1:
+                ui.render_kpi("Ulasan Dianalisis", f"{log['dianalisis']:,}", f"Dari {log['dibaca']:,} baris terbaca")
+            with k2:
+                ui.render_kpi("Dibuang", f"{dibuang:,}", f"Pendek {log['pendek']} · duplikat {log['duplikat']} · kosong {log['kosong']}", muted=True)
+            with k3:
+                ui.render_kpi("Topik Terdeteksi", f"{n_topik} Topik", "Di luar outlier (-1)", muted=True)
+            with k4:
+                ui.render_kpi("Topik Terbanyak", top_row.index[0].split(" · ")[0] if not top_row.empty else "-", f"{int(top_row.iloc[0]):,} ulasan" if not top_row.empty else "", muted=True)
+            if log["dipotong"] > 0:
+                st.info(f"File berisi lebih dari {MAX_ROWS:,} baris. {log['dipotong']:,} baris terakhir tidak diproses.")
+
+            with st.container(border=True):
+                ui.render_section_header("Distribusi Topik pada Dataset yang Diunggah", "Warna batang menunjukkan emosi dominan historis klaster (dari data training), bukan emosi tiap ulasan.")
+                cnt = res.groupby(["prediksi_topik", "prediksi_label_topik"]).size().reset_index(name="Jumlah")
+                if df_emosi is not None and "topic" in df_emosi.columns:
+                    cnt = cnt.merge(df_emosi[["topic", "Emosi dominan"]], left_on="prediksi_topik", right_on="topic", how="left")
+                else:
+                    cnt["Emosi dominan"] = None
+                cnt["Emosi dominan"] = cnt["Emosi dominan"].fillna("Outlier")
+                cnt = cnt.sort_values("Jumlah", ascending=True)
+                fig_b = px.bar(
+                    cnt, x="Jumlah", y="prediksi_label_topik", color="Emosi dominan", orientation="h", text="Jumlah",
+                    color_discrete_map={**ui.EMOTION_COLORS, "Outlier": "#94A3B8"},
+                )
+                fig_b.update_traces(textposition="outside", cliponaxis=False, marker_line_width=0)
+                ui.style_plotly(fig_b, height=max(320, len(cnt) * 34 + 90)).update_layout(xaxis_title="Jumlah Ulasan", yaxis_title="")
+                st.plotly_chart(fig_b, width="stretch")
+
+            with st.container(border=True):
+                ui.render_section_header("Tabel Hasil Prediksi")
+                st.caption(
+                    "Prediksi memakai kemiripan cosine ke topik terdekat, sehingga bisa sedikit berbeda "
+                    "dari penetapan topik di notebook (yang memakai HDBSCAN)."
+                )
+                show_cols = [c for c in [col_txt, "prediksi_topik", "prediksi_label_topik", "emosi_dominan_klaster"] if c in res.columns]
+                st.dataframe(res[show_cols], hide_index=True, width="stretch")
+                st.download_button(
+                    "Unduh Hasil (CSV)",
+                    data=res.to_csv(index=False).encode("utf-8-sig"),
+                    file_name="hasil_prediksi_topik.csv",
+                    mime="text/csv",
+                )
+
+# ==========================================
+# HALAMAN 5: EVALUASI HYPERPARAMETER TUNING
 # ==========================================
 elif menu == "Evaluasi Tuning Model":
     if df_tuning is None:
@@ -413,7 +556,7 @@ elif menu == "Evaluasi Tuning Model":
     else:
         df_t = df_tuning.sort_values("c_v", ascending=False).reset_index(drop=True).copy()
         df_t["outlier_pct"] = (df_t["outlier_ratio"] * 100).round(2)
-        best = df_t.iloc[0]
+        best = pick_best_tuning(df_t)
 
         b1, b2, b3, b4 = st.columns(4)
         with b1:
